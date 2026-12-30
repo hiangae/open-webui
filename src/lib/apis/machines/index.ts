@@ -766,6 +766,12 @@ export const moveEntry = async (
 	return res;
 };
 
+// Restored with Browser Proxy mode (removed in eb31f5ced1, needed by Tabs/Browser.svelte).
+export const getPortProxyUrl = (baseUrl: string, port: number, path: string = ''): string => {
+	if (!get(config)?.features?.enable_tool_servers) return '';
+	return `${baseUrl.replace(/\/$/, '')}/proxy/${port}/${path}`;
+};
+
 export const getListeningPorts = async (target: MachineTarget): Promise<ListeningPort[]> => {
 	const url = `${target.baseUrl.replace(/\/$/, '')}/ports`;
 	const res = await fetch(url, {
