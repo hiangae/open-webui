@@ -2632,6 +2632,7 @@
 									sessionId={tab.sessionId}
 									active={panelVisible && visibleTabIds.has(tab.id)}
 									overlay={isDragging}
+									onOpenBrowser={(url) => openBrowser(undefined, tab.machineId, undefined, url)}
 									onNavigate={(path, label) => updateViewTab(chatView, tab.id, { path, label })}
 									onUnavailable={(message, status) => {
 										if (chatView === viewEntry)

@@ -13,6 +13,7 @@
 		canGoForward: boolean;
 	}) => void;
 	export let onError: (error: string) => void = () => {};
+	export let onFailure: (error: string) => void = onError;
 	export let onStatus: (status: string) => void = () => {};
 	let surface: HTMLDivElement;
 	let frame = '';
@@ -88,7 +89,7 @@
 				} else if (active && !disposed) {
 					if (++vncAttempts >= 3) {
 						onStatus('');
-						onError('Chrome display connection failed.');
+						onFailure('Chrome display connection failed.');
 						return;
 					}
 					onStatus('Reconnecting…');
@@ -98,7 +99,7 @@
 		} catch (error) {
 			if (generation === vncGeneration) {
 				onStatus('');
-				onError(error instanceof Error ? error.message : String(error));
+				onFailure(error instanceof Error ? error.message : String(error));
 			}
 		}
 	};
@@ -244,11 +245,11 @@
 					if (message.type === 'state') {
 						transport = message.transport ?? 'jpeg';
 						onState(message);
-						if (message.error) onError(message.error);
+						if (message.error) onFailure(message.error);
 						else onError('');
 					}
 				} catch (error) {
-					onError(error instanceof Error ? error.message : String(error));
+					onFailure(error instanceof Error ? error.message : String(error));
 				}
 			};
 			socket.onclose = (event) => {
@@ -267,7 +268,7 @@
 				}
 				if (++attempts >= 3) {
 					onStatus('');
-					onError('Chrome connection failed.');
+					onFailure('Chrome connection failed.');
 					return;
 				}
 				onError('');

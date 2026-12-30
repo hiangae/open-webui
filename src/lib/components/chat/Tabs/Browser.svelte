@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { getContext, onMount } from 'svelte';
+	import { getContext, onMount, tick } from 'svelte';
 	import Dropdown from '../../common/Dropdown.svelte';
 	import DropdownMenu from '../../common/DropdownMenu.svelte';
 	import Switch from '../../common/Switch.svelte';
@@ -10,15 +10,14 @@
 		browserViewUrl,
 		type BrowserSession
 	} from '$lib/apis/machines/browser';
-	import { MachineRequestError, type MachineTarget } from '$lib/apis/machines';
+	import { getPortProxyUrl, MachineRequestError, type MachineTarget } from '$lib/apis/machines';
 	import PortList from '../FileNav/PortList.svelte';
+	import { settings } from '$lib/stores';
 	import Icon from '../FileNav/Icon.svelte';
 	import Tooltip from '../../common/Tooltip.svelte';
 
 	const i18n = getContext<any>('i18n');
-	// Dynamic keys for i18next-parser.
-	// $i18n.t('Balanced')
-	// $i18n.t('Crisp')
+	export let baseUrl = '';
 	export let target: MachineTarget | null = null;
 
 	export let active = true;
@@ -54,16 +53,20 @@
 		if (session && sessionTarget)
 			void updateBrowserSession(sessionTarget, session.id, { url, title }).catch(() => {});
 	};
-	const reload = () => chrome?.command('reload');
+	const reload = () => (session ? chrome?.command('reload') : navigate(currentUrl, false));
 	let urlInput = initialUrl;
 	let currentUrl = '';
+	let frameUrl = '';
+	let frameKey = 0;
+	let iframe: HTMLIFrameElement;
 	let addressInput: HTMLInputElement;
+	let history: string[] = [];
+	let historyIndex = -1;
 	let error = '';
 	let connectionStatus = '';
 	let loading = false;
-	// A port is only reachable from the machine's own Chrome.
-	$: externalUrl =
-		/^https?:\/\//.test(currentUrl) && !isLocal(new URL(currentUrl)) ? currentUrl : '';
+	$: canGoBack = session ? chromeBack : historyIndex > 0;
+	$: canGoForward = session ? chromeForward : historyIndex < history.length - 1;
 
 	const address = (value: string): URL => {
 		const input = value.trim();
@@ -77,21 +80,104 @@
 			throw new Error($i18n.t('Enter an HTTP or HTTPS URL without credentials.'));
 		return url;
 	};
-	const isLocal = (url: URL) =>
-		['localhost', '127.0.0.1', '0.0.0.0', '[::1]'].includes(url.hostname);
-	const navigate = (value = urlInput) => {
-		if (!session || !value.trim()) return;
+	const localPort = (url: URL) =>
+		['localhost', '127.0.0.1', '0.0.0.0', '[::1]'].includes(url.hostname)
+			? Number(url.port || (url.protocol === 'https:' ? 443 : 80))
+			: null;
+	const source = (url: URL) => {
+		const port = localPort(url);
+		if (port === null) return url.href;
+		if (!baseUrl) throw new Error($i18n.t('Select a machine to open localhost URLs.'));
+		return getPortProxyUrl(baseUrl, port, url.pathname.slice(1) + url.search + url.hash);
+	};
+	const remember = (url: string, replace = false) => {
+		if (replace && historyIndex >= 0) {
+			history[historyIndex] = url;
+			return;
+		}
+		if (history[historyIndex] === url) return;
+		history = [...history.slice(0, historyIndex + 1), url];
+		historyIndex = history.length - 1;
+	};
+	const navigate = (value = urlInput, addHistory = true) => {
+		if (!value.trim()) return;
 		try {
 			const url = address(value);
+			const src = source(url);
 			currentUrl = url.href;
 			urlInput = url.href;
-			chrome?.command('navigate', { url: url.href });
+			if (!session && addHistory) remember(url.href);
+			if (session) chrome?.command('navigate', { url: url.href });
+			else {
+				frameUrl = src;
+				frameKey++;
+			}
 			persist(url.href, url.host);
 			loading = true;
 			error = '';
 			onNavigate(url.href, url.host);
 		} catch (reason) {
 			error = reason instanceof Error ? reason.message : String(reason);
+		}
+	};
+	const move = (step: number) => {
+		if (session) {
+			chrome?.command(step < 0 ? 'back' : 'forward');
+			return;
+		}
+		const next = historyIndex + step;
+		if (next < 0 || next >= history.length) return;
+		historyIndex = next;
+		navigate(history[next], false);
+	};
+	const loaded = () => {
+		loading = false;
+		try {
+			const location = iframe.contentWindow?.location;
+			if (!location || location.href === 'about:blank') return;
+			const url = new URL(currentUrl);
+			const port = localPort(url);
+			let next: URL;
+			if (port !== null) {
+				const prefix = new URL(getPortProxyUrl(baseUrl, port), window.location.origin);
+				if (location.origin !== prefix.origin || !location.pathname.startsWith(prefix.pathname))
+					return;
+				next = new URL(
+					location.pathname.slice(prefix.pathname.length) + location.search + location.hash,
+					`${url.origin}/`
+				);
+			} else next = address(location.href);
+			currentUrl = next.href;
+			urlInput = next.href;
+			remember(next.href);
+			onNavigate(next.href, iframe.contentDocument?.title || next.host);
+		} catch {
+			/* Cross-origin pages do not expose their location or title. */
+		}
+	};
+	const receiveNavigation = (event: MessageEvent) => {
+		if (event.source !== iframe?.contentWindow || !currentUrl) return;
+		const expectedOrigin = new URL(frameUrl, window.location.origin).origin;
+		if (event.origin !== 'null' && event.origin !== expectedOrigin) return;
+		const data = event.data;
+		if (!data || typeof data.url !== 'string') return;
+		try {
+			const url = address(data.url);
+			if (data.type === 'terminal-browser-navigate') {
+				navigate(url.href, !data.replace);
+			} else if (data.type === 'terminal-browser-state') {
+				if (!session && url.origin !== new URL(currentUrl).origin) return;
+				if (currentUrl !== url.href || document.activeElement !== addressInput) urlInput = url.href;
+				currentUrl = url.href;
+				remember(url.href, data.replace === true);
+				persist(url.href, typeof data.title === 'string' ? data.title : url.host);
+				onNavigate(
+					url.href,
+					typeof data.title === 'string' && data.title.trim() ? data.title : url.host
+				);
+			}
+		} catch {
+			/* Ignore malformed messages from page content. */
 		}
 	};
 	onMount(() => {
@@ -106,6 +192,7 @@
 			if (session && sessionTarget)
 				void updateBrowserSession(sessionTarget, session.id, {}).catch(() => {});
 		}, 60_000);
+		window.addEventListener('message', receiveNavigation);
 		window.addEventListener('pagehide', release);
 		ready = (async () => {
 			try {
@@ -127,6 +214,7 @@
 		})();
 		return () => {
 			disposed = true;
+			window.removeEventListener('message', receiveNavigation);
 			window.removeEventListener('pagehide', release);
 			clearInterval(heartbeat);
 			release();
@@ -136,7 +224,7 @@
 
 <div class="flex h-full min-h-0 min-w-0 flex-col overflow-hidden">
 	<div class="flex min-w-0 shrink-0 items-center gap-1 px-1.5 py-[3px] sm:px-2">
-		{#each [{ name: 'Back', icon: 'chevron-left', disabled: !chromeBack, action: () => chrome?.command('back') }, { name: 'Forward', icon: 'chevron-right', disabled: !chromeForward, action: () => chrome?.command('forward') }, { name: 'Refresh', icon: 'refresh', disabled: !currentUrl, action: reload }] as button}
+		{#each [{ name: 'Back', icon: 'chevron-left', disabled: !canGoBack, action: () => move(-1) }, { name: 'Forward', icon: 'chevron-right', disabled: !canGoForward, action: () => move(1) }, { name: 'Refresh', icon: 'refresh', disabled: !currentUrl, action: reload }] as button}
 			<Tooltip content={$i18n.t(button.name)}
 				><button
 					type="button"
@@ -146,7 +234,8 @@
 					on:click={button.action}
 					><Icon
 						name={button.icon}
-						class="size-3 {button.icon === 'refresh' && loading ? 'animate-spin' : ''}"
+						size={12}
+						class={button.icon === 'refresh' && loading ? 'animate-spin' : ''}
 					/></button
 				></Tooltip
 			>
@@ -164,10 +253,15 @@
 			<Tooltip content={$i18n.t('Open in new tab')}
 				><button
 					type="button"
-					disabled={!externalUrl}
+					disabled={!currentUrl && !frameUrl}
 					aria-label={$i18n.t('Open in new tab')}
 					class="absolute top-1/2 end-1 z-10 grid h-5 w-5 -translate-y-1/2 place-items-center rounded-full text-xs text-base-500 hover:bg-base-200/60 disabled:pointer-events-none disabled:opacity-35 dark:hover:bg-base-0/8"
-					on:click={() => window.open(externalUrl, '_blank', 'noopener,noreferrer')}>↗</button
+					on:click={() =>
+						window.open(
+							session ? source(new URL(currentUrl)) : frameUrl,
+							'_blank',
+							'noopener,noreferrer'
+						)}>↗</button
 				></Tooltip
 			>
 		</form>
@@ -177,7 +271,7 @@
 					type="button"
 					aria-label={$i18n.t('Browser options')}
 					class="flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-base-500 transition-colors hover:bg-base-100 hover:text-base-700 disabled:pointer-events-none disabled:opacity-35 dark:hover:bg-base-0/6 dark:hover:text-base-300"
-					><Icon name="three-dots" class="size-3" /></button
+					><Icon name="three-dots" size={12} /></button
 				>
 				<div slot="content">
 					<DropdownMenu className="w-48 font-normal">
@@ -193,7 +287,7 @@
 								class="font-normal"
 							>
 								<span class="flex-1 text-start">{$i18n.t(item.label)}</span>
-								{#if quality === item.value}<Icon name="check" class="size-3" />{/if}
+								{#if quality === item.value}<Icon name="check" size={12} />{/if}
 							</button>
 						{/each}
 						<hr class="border-base-100 dark:border-base-800" />
@@ -218,7 +312,7 @@
 				type="button"
 				aria-label={$i18n.t('Close')}
 				class="flex size-5 shrink-0 items-center justify-center text-base-500 dark:text-base-400"
-				on:click={onClose}><Icon name="xmark" class="size-2.75" /></button
+				on:click={onClose}><Icon name="xmark" size={11} /></button
 			>{/if}
 	</div>
 	{#if error}
@@ -252,17 +346,32 @@
 					}}
 				/>
 			</div>
+		{:else if frameUrl}
+			{#key frameKey}<iframe
+					bind:this={iframe}
+					src={frameUrl}
+					title={$i18n.t('Browser')}
+					class="block h-full w-full border-0 bg-base-0"
+					sandbox="allow-scripts{!session &&
+					($settings?.machinePreviewAllowSameOrigin ??
+						$settings?.terminalPreviewAllowSameOrigin ??
+						false)
+						? ' allow-same-origin'
+						: ''} allow-forms allow-popups allow-modals allow-downloads"
+					on:load={loaded}
+				></iframe>{/key}
 		{/if}
-		{#if !currentUrl}<div class="flex h-full overflow-y-auto p-6">
+		{#if !currentUrl && !frameUrl}<div class="flex h-full overflow-y-auto p-6">
 				<div class="m-auto w-full max-w-xs">
 					<div class="flex items-center gap-2 text-sm text-base-700 dark:text-base-200">
-						<Icon name="browser" strokeWidth={1.4} class="size-4.5 text-base-400" />
+						<Icon name="browser" size={18} strokeWidth={1.4} class="text-base-400" />
 						{$i18n.t('Browser')}
 					</div>
 					{#if target}
 						<div class="mt-3">
 							<PortList
 								{target}
+								previewBaseUrl={baseUrl}
 								{active}
 								on:previewPort={(event) => navigate(`http://localhost:${event.detail}/`)}
 							/>
